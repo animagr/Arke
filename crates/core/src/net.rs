@@ -29,6 +29,29 @@ pub enum Reach {
     Unknown,
 }
 
+/// Servers the probe found down while Windows listed them all the same: a firewall or a proxy
+/// that refuses Arke's own connections but not Windows' SMB client (#1161). They aren't probed
+/// again until Arke restarts; their listings decide, as for any other folder.
+static MISJUDGED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// Notes that the probe found `server` down while Windows reached it (see [`probe_trusted`]).
+pub fn probe_misjudged(server: &str) {
+    let mut misjudged = MISJUDGED.lock();
+    if !misjudged.iter().any(|s| s.eq_ignore_ascii_case(server)) {
+        log::info!("{server} answered though the probe found it down: not probing it again");
+        misjudged.push(server.to_owned());
+    }
+}
+
+/// Whether the probe's word on `server` counts: not once it found the server down while Windows
+/// reached it.
+pub fn probe_trusted(server: &str) -> bool {
+    !MISJUDGED
+        .lock()
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(server))
+}
+
 /// Probes network locations. Implemented in the app, since mapped drives need Windows to
 /// tell which share they point to.
 pub trait NetProbe: Send + Sync + 'static {
@@ -82,6 +105,22 @@ pub fn bare_server(path: &Path) -> Option<&str> {
     valid.then_some(server)
 }
 
+/// Whether typed or pasted `text` addresses an SMB share: `smb://server/share` or
+/// `\\server\share` (not a device path, `\\?\` or `\\.\`). String handling only.
+pub fn is_smb_address(text: &str) -> bool {
+    let text = text.trim().trim_matches('"').trim();
+    let url = text
+        .get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("smb://"));
+    url || bare_server(Path::new(text)).is_some() || {
+        // `\\server\share[\folder]`: bare_server only takes the server alone.
+        text.strip_prefix(r"\\").is_some_and(|rest| {
+            let server = rest.split('\\').next().unwrap_or_default();
+            !server.is_empty() && server != "?" && server != "." && rest.contains('\\')
+        })
+    }
+}
+
 /// `\\server\share` itself (with or without the trailing backslash), not a folder inside it.
 pub fn is_share_root(path: &Path) -> bool {
     let mut components = path.components();
@@ -99,6 +138,31 @@ pub fn share_server(path: &Path) -> Option<&str> {
     let lower = server.to_ascii_lowercase();
     let listed_as_folder = lower == "wsl$" || lower == "wsl.localhost" || lower.contains('@');
     (!listed_as_folder).then_some(server)
+}
+
+/// Whether the UNC path `\\server\share\...` (or `\\?\UNC\...`) is served by the WebDAV
+/// redirector: a server written `server@SSL` or `server@8080`, or a share or folder named
+/// `DavWWWRoot`. String handling only.
+pub fn is_webdav_unc(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let Some(rest) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split(['\\', '/']);
+    let server = parts.next().unwrap_or_default();
+    server.contains('@') || parts.any(|p| p.eq_ignore_ascii_case("DavWWWRoot"))
+}
+
+/// Whether `path` is on a WebDAV server reached through Windows' WebDAV redirector: a UNC path of
+/// that kind, or a mapped drive `unc` says points to one. Such locations throttle and drop the
+/// connection when walked whole, so they are never added to the index automatically.
+pub fn is_webdav_location(path: &Path, unc: impl Fn(&Path) -> Option<PathBuf>) -> bool {
+    is_webdav_unc(path) || unc(path).is_some_and(|target| is_webdav_unc(&target))
 }
 
 /// Whether `path` is inside a WSL distro (`\\wsl$\<distro>\...` or `\\wsl.localhost\<distro>\...`).
@@ -151,6 +215,9 @@ pub enum FailKind {
     Offline,
     /// Needs sign-in: offer "Sign in..." (Windows credential dialog).
     NeedsLogin,
+    /// The user was asked for something it takes (an archive's password) and said no: nothing to
+    /// report where there is something else to show.
+    Declined,
 }
 
 /// An error that already knows how to present itself: remote locations (SFTP, WebDAV) wrap their
@@ -302,7 +369,7 @@ pub fn tcp_reach_with(
 /// The Win32 error code in an `HRESULT_FROM_WIN32` value (`0x8007xxxx`), which shell APIs return
 /// for the same errors; other codes as they are. Without this, "network path not found" arriving
 /// as 0x80070035 showed its raw number and no Retry.
-const fn win32_code(code: i32) -> i32 {
+pub(crate) const fn win32_code(code: i32) -> i32 {
     const FACILITY_WIN32: u32 = 0x8007_0000;
     let bits = code.cast_unsigned();
     if bits & 0xFFFF_0000 == FACILITY_WIN32 {
@@ -383,6 +450,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smb_addresses_are_recognised() {
+        for yes in [
+            "smb://host/share",
+            " \"SMB://host/share/dir\" ",
+            r"\\host\share",
+            r"\\host\share\dir",
+            r"\\host",
+        ] {
+            assert!(is_smb_address(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "/home/me",
+            r"C:\docs",
+            r"\\?\C:\docs",
+            r"\\.\pipe\x",
+            "sftp://host/share",
+            "smb:/host",
+        ] {
+            assert!(!is_smb_address(no), "{no}");
+        }
+    }
+
+    #[test]
     fn wsl_paths_are_recognised() {
         for yes in [
             r"\\wsl$\Ubuntu\home",
@@ -404,6 +495,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn finds_the_server_of_unc_paths() {
         assert_eq!(
             server_of(Path::new(r"\\nas\share\docs")),
@@ -438,6 +530,39 @@ mod tests {
     }
 
     #[test]
+    fn webdav_locations_are_recognized() {
+        for dav in [
+            r"\\contoso.sharepoint.com@SSL\DavWWWRoot\sites\team",
+            r"\\server@8080\share",
+            r"\\server@SSL",
+            r"\\server\DavWWWRoot\docs",
+            r"\\server\davwwwroot",
+            r"\\?\UNC\server@SSL\DavWWWRoot\x",
+        ] {
+            assert!(is_webdav_unc(Path::new(dav)), "{dav}");
+        }
+        for plain in [
+            r"\\nas\docs",
+            r"\\nas\docs\DavWWWRootNot",
+            r"\\wsl$\Ubuntu",
+            r"C:\Users",
+            r"X:\",
+            "sftp://host/dav",
+        ] {
+            assert!(!is_webdav_unc(Path::new(plain)), "{plain}");
+        }
+        let mapped = |p: &Path| {
+            (p == Path::new(r"X:\")).then(|| PathBuf::from(r"\\host@SSL\DavWWWRoot\lib"))
+        };
+        assert!(is_webdav_location(Path::new(r"X:\"), mapped));
+        assert!(!is_webdav_location(Path::new(r"Y:\"), mapped));
+        assert!(is_webdav_location(Path::new(r"\\h@SSL\DavWWWRoot"), |_| {
+            None
+        }));
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn bare_server_paths_are_recognized() {
         assert_eq!(bare_server(Path::new(r"\\192.0.2.10")), Some("192.0.2.10"));
         assert_eq!(bare_server(Path::new(r"\\nas\")), Some("nas"));
@@ -505,6 +630,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows error codes")]
     fn network_errors_get_the_right_button() {
         let kind =
             |code: i32, network: bool| describe(&io::Error::from_raw_os_error(code), network).1;
@@ -519,6 +645,12 @@ mod tests {
         assert_eq!(
             describe(&io::Error::from_raw_os_error(hresult), true).0,
             describe(&io::Error::from_raw_os_error(53), true).0
+        );
+        // No permission on a local folder, as an HRESULT (0x80070005): in words (#1069).
+        let denied = 0x8007_0005_u32.cast_signed();
+        assert_eq!(
+            describe(&io::Error::from_raw_os_error(denied), false).0,
+            t!("io.denied")
         );
         assert_eq!(kind(64, true), FailKind::Offline, "connection dropped");
         assert_eq!(kind(121, true), FailKind::Offline, "timeout");

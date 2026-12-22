@@ -43,6 +43,9 @@ impl Workspace {
         if self.go_to_page(existing.as_ref(), window, cx) {
             return;
         }
+        // A pinned tab keeps what it shows: the bin gets a tab of its own, as Home and a folder do
+        // (#1558).
+        let new_tab = self.needs_own_tab(new_tab, cx);
         if new_tab {
             self.open_page_tab(window, cx);
         } else {
@@ -57,18 +60,37 @@ impl Workspace {
         }
     }
 
-    /// "Empty Recycle Bin" or "Restore all" from the sidebar row's menu (#679): opens the page (or
-    /// goes to it), which asks as its own buttons do, once the whole bin is listed.
+    /// "Empty Recycle Bin" or "Restore all" from the sidebar row's menu (#679): asks as the page's
+    /// own buttons do, once the whole bin is listed. The page asks when it is the one shown;
+    /// otherwise the question comes over what is, which stays (#1057).
     pub(super) fn ask_recycle_whole(
         &mut self,
         job: crate::recycle_bin::Job,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_recycle(false, window, cx);
-        if let Some(page) = &self.pages.recycle {
+        if let Some(page) = self.pages.recycle.as_ref().filter(|p| self.shows(&p.owner)) {
             page.view.update(cx, |bin, cx| bin.ask_whole(job, cx));
+            return;
         }
+        // One at a time: the bin is being listed for it, or emptied.
+        if self.pages.recycle_ask.is_some() {
+            return;
+        }
+        let shell = Arc::clone(&self.services.shell);
+        let back = self
+            .page_focus(cx)
+            .unwrap_or_else(|| gpui::Focusable::focus_handle(self.active_view().read(cx), cx));
+        let view = cx.new(|cx| RecycleBin::ask_only(shell, job, back, window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_recycle_event);
+        self.pages.recycle_ask = Some((view, events));
+        cx.notify();
+    }
+
+    /// The question asked without the Recycle Bin page, if one is open.
+    pub(super) fn render_recycle_ask(&self) -> Option<AnyElement> {
+        let (view, _) = self.pages.recycle_ask.as_ref()?;
+        Some(view.clone().into_any_element())
     }
 
     /// Shows the Recycle Bin page over the active tab (`new_tab`: the tab was opened for it).
@@ -80,7 +102,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let shell = Arc::clone(&self.services.shell);
-        let view = cx.new(|cx| RecycleBin::new(shell, window, cx));
+        let fs = Arc::clone(&self.services.fs);
+        let view = cx.new(|cx| RecycleBin::new(shell, Some(fs), window, cx));
         // The tab's list, which hears the drops of what is dragged out of the page (#739).
         let runner = self.active_view().downgrade();
         view.update(cx, |page, _| page.set_runner(runner));
@@ -99,6 +122,12 @@ impl Workspace {
         self.pages.recycle.as_ref().map(|p| p.view.focus_handle(cx))
     }
 
+    /// Whether the page has notices of its own up.
+    pub(super) fn recycle_has_toasts(&self, cx: &App) -> bool {
+        let page = self.pages.recycle.as_ref();
+        page.is_some_and(|p| p.view.read(cx).has_toasts(cx))
+    }
+
     pub(super) fn close_recycle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.pages.recycle.take() {
             self.dismiss_page(&page.owner, window, cx);
@@ -115,6 +144,18 @@ impl Workspace {
         match event {
             RecycleEvent::Close => self.close_recycle(window, cx),
             RecycleEvent::Changed => self.refresh_disk_space(cx),
+            RecycleEvent::Asked(said) => {
+                self.pages.recycle_ask = None;
+                self.active_view().update(cx, |explorer, cx| {
+                    match said {
+                        Ok(Some(text)) => explorer.notice.text = Some(text.to_string()),
+                        Ok(None) => {}
+                        Err(why) => explorer.error = Some(why.to_string()),
+                    }
+                    cx.notify();
+                });
+                cx.notify();
+            }
             RecycleEvent::OpenFolder(path) => {
                 self.close_recycle(window, cx);
                 let path = path.clone();
@@ -140,6 +181,17 @@ impl Workspace {
     pub(super) fn recycle_refresh(&self, cx: &mut App) {
         if let Some(page) = &self.pages.recycle {
             page.view.update(cx, RecycleBin::refresh);
+        }
+    }
+
+    /// Refresh (the button, F5, the menu) while the tab shows the page: lists the bin again, as the
+    /// page's own F5 does, rather than the folder under it (#1881).
+    pub(super) fn recycle_reload(&self, source: &Entity<crate::explorer::Explorer>, cx: &mut App) {
+        let shown = self.pages.recycle.as_ref().filter(|p| {
+            self.shows(&p.owner) && self.active_view().entity_id() == source.entity_id()
+        });
+        if let Some(page) = shown {
+            page.view.update(cx, RecycleBin::reload);
         }
     }
 

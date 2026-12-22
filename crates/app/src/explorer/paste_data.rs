@@ -3,7 +3,6 @@
 //! name and the bytes; the file is created like any new file (`ops.rs`).
 
 use std::collections::HashSet;
-use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::shell::{ClipboardData, Shell, ShellError};
@@ -65,7 +64,7 @@ fn trim_png(mut png: Vec<u8>) -> Vec<u8> {
 /// A device-independent bitmap, as a PNG; `None` when it can't be read.
 fn png_of_dib(dib: &[u8]) -> Option<Vec<u8>> {
     let bmp = bmp_of_dib(dib)?;
-    let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
+    let decoded = arke_core::thumbs::load_image(&bmp, image::ImageFormat::Bmp).ok()?;
     let mut rgba = decoded.to_rgba8();
     // A 32-bit bitmap without a stated alpha channel has zeros there: it is opaque.
     if rgba.pixels().all(|p| p.0[3] == 0) {
@@ -73,11 +72,7 @@ fn png_of_dib(dib: &[u8]) -> Option<Vec<u8>> {
             p.0[3] = 255;
         }
     }
-    let mut png = Vec::new();
-    image::DynamicImage::ImageRgba8(rgba)
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(png)
+    arke_core::thumbs::to_png(&rgba).ok()
 }
 
 /// The bytes of a `.bmp` file holding this bitmap: its file header, then the bitmap as it is.
@@ -133,7 +128,7 @@ mod tests {
     fn a_bitmap_becomes_a_png_with_the_same_pixels() {
         let png = png_of_dib(&red_dib()).expect("a plain 24-bit bitmap reads");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        let back = image::load_from_memory(&png)
+        let back = arke_core::thumbs::load_any_image(&png)
             .expect("the PNG decodes")
             .to_rgba8();
         assert_eq!(back.dimensions(), (1, 1));

@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::error::{HostKey, RemoteError, RemoteResult};
 use crate::known_hosts::{KnownHosts, Verdict, host_pattern};
+use crate::rsa_key::{self, RsaKey};
 
 /// Name resolution and TCP connect.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -207,6 +208,10 @@ pub(crate) fn sftp_error(err: SftpError) -> RemoteError {
 
 async fn sign_in(handle: &mut Handle<Client>, user: &str, auth: &SshAuth) -> RemoteResult<()> {
     if let Some(path) = &auth.key_file {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if let Some(rsa) = RsaKey::from_pem(&text) {
+            return rsa_sign_in(handle, user, &rsa?).await;
+        }
         let key = match russh::keys::load_secret_key(path, auth.secret.as_deref()) {
             Ok(key) => key,
             Err(russh::keys::Error::KeyIsEncrypted) if auth.secret.is_none() => {
@@ -215,8 +220,10 @@ async fn sign_in(handle: &mut Handle<Client>, user: &str, auth: &SshAuth) -> Rem
             Err(russh::keys::Error::KeyIsEncrypted) => return Err(RemoteError::LoginFailed),
             Err(err) => return Err(RemoteError::BadKey(err.to_string())),
         };
-        let hash = handle_rsa_hash(handle).await;
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        if let Some(rsa) = RsaKey::from_openssh(&key) {
+            return rsa_sign_in(handle, user, &rsa?).await;
+        }
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
         let result = handle
             .authenticate_publickey(user, key)
             .await
@@ -238,19 +245,48 @@ async fn sign_in(handle: &mut Handle<Client>, user: &str, auth: &SshAuth) -> Rem
             Err(RemoteError::LoginFailed)
         };
     }
-    if agent_sign_in(handle, user).await {
-        return Ok(());
+    // No password and no key file: the SSH agent's keys are all there is to try (#1628), and when
+    // none worked the failure says which way, so an empty password isn't taken for the problem.
+    match agent_sign_in(handle, user).await {
+        AgentTry::Signed => Ok(()),
+        AgentTry::NoKey => {
+            log::info!("sftp: no password, and no SSH agent key to try");
+            Err(RemoteError::NoAgentKey)
+        }
+        AgentTry::Refused => {
+            log::info!("sftp: the server took none of the SSH agent's keys");
+            Err(RemoteError::AgentRefused)
+        }
     }
-    Err(RemoteError::NeedsLogin)
 }
 
-async fn handle_rsa_hash(handle: &Handle<Client>) -> Option<HashAlg> {
-    handle
-        .best_supported_rsa_hash()
-        .await
-        .ok()
-        .flatten()
-        .flatten()
+/// How signing in with an SSH agent went; the later the variant, the further it got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AgentTry {
+    /// No agent to ask, it didn't answer, or it holds no key.
+    NoKey,
+    /// The server took none of its keys.
+    Refused,
+    /// A key was taken.
+    Signed,
+}
+
+/// Signs in with an RSA key file, with each hash the server may take.
+async fn rsa_sign_in(handle: &mut Handle<Client>, user: &str, key: &RsaKey) -> RemoteResult<()> {
+    // SHA-1 (`None`) isn't signed with: a server that takes nothing newer refuses the key.
+    for hash in rsa_hashes(handle).await.iter().flatten() {
+        let result = handle
+            .authenticate_publickey_with(user, key.public().clone(), Some(*hash), &mut &*key)
+            .await?;
+        if result.success() {
+            return Ok(());
+        }
+    }
+    Err(RemoteError::LoginFailed)
+}
+
+async fn rsa_hashes(handle: &Handle<Client>) -> &'static [Option<HashAlg>] {
+    rsa_key::hashes(handle.best_supported_rsa_hash().await.ok().flatten())
 }
 
 /// Most keys tried from an agent (servers drop the connection after a few failures).
@@ -258,33 +294,41 @@ const AGENT_MAX_KEYS: usize = 5;
 
 /// Tries the keys of a running SSH agent: Windows' OpenSSH agent, then Pageant.
 #[cfg(windows)]
-async fn agent_sign_in(handle: &mut Handle<Client>, user: &str) -> bool {
+async fn agent_sign_in(handle: &mut Handle<Client>, user: &str) -> AgentTry {
     use russh::keys::agent::client::AgentClient;
+    let mut best = AgentTry::NoKey;
     let pipe =
         tokio::net::windows::named_pipe::ClientOptions::new().open(r"\\.\pipe\openssh-ssh-agent");
     if let Ok(pipe) = pipe {
         let mut agent = AgentClient::connect(pipe);
-        if try_agent(handle, user, &mut agent).await {
-            return true;
+        best = best.max(try_agent(handle, user, &mut agent).await);
+        if best == AgentTry::Signed {
+            return best;
         }
     }
     if let Ok(mut agent) = AgentClient::connect_pageant().await {
-        return try_agent(handle, user, &mut agent).await;
+        best = best.max(try_agent(handle, user, &mut agent).await);
     }
-    false
+    best
 }
 
+/// Tries the keys of the SSH agent `SSH_AUTH_SOCK` names (ssh-agent, GNOME Keyring, KeePassXC...).
 #[cfg(not(windows))]
-async fn agent_sign_in(_: &mut Handle<Client>, _: &str) -> bool {
-    false
+async fn agent_sign_in(handle: &mut Handle<Client>, user: &str) -> AgentTry {
+    use russh::keys::agent::client::AgentClient;
+    let connect = tokio::time::timeout(Duration::from_secs(3), AgentClient::connect_env());
+    let Ok(Ok(mut agent)) = connect.await else {
+        log::info!("sftp: no SSH agent to connect to (SSH_AUTH_SOCK)");
+        return AgentTry::NoKey;
+    };
+    try_agent(handle, user, &mut agent).await
 }
 
-#[cfg(windows)]
 async fn try_agent<S>(
     handle: &mut Handle<Client>,
     user: &str,
     agent: &mut russh::keys::agent::client::AgentClient<S>,
-) -> bool
+) -> AgentTry
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -292,22 +336,37 @@ where
     let Ok(Ok(identities)) =
         tokio::time::timeout(Duration::from_secs(3), agent.request_identities()).await
     else {
-        return false;
+        log::info!("sftp: the SSH agent did not list its keys");
+        return AgentTry::NoKey;
     };
-    let hash = handle_rsa_hash(handle).await;
-    for identity in identities.into_iter().take(AGENT_MAX_KEYS) {
-        let AgentIdentity::PublicKey { key, .. } = identity else {
-            continue;
-        };
+    let keys: Vec<PublicKey> = identities
+        .into_iter()
+        .filter_map(|identity| match identity {
+            AgentIdentity::PublicKey { key, .. } => Some(key),
+            AgentIdentity::Certificate { .. } => None,
+        })
+        .collect();
+    if keys.is_empty() {
+        log::info!("sftp: the SSH agent holds no key");
+        return AgentTry::NoKey;
+    }
+    // Every key once, then the RSA ones with what else the server may take.
+    let hashes = rsa_hashes(handle).await;
+    let tries = hashes.iter().enumerate().flat_map(|(ix, &hash)| {
+        keys.iter()
+            .filter(move |key| ix == 0 || rsa_key::is_rsa(key))
+            .map(move |key| (key.clone(), hash))
+    });
+    for (key, hash) in tries.take(AGENT_MAX_KEYS) {
         if let Ok(result) = handle
             .authenticate_publickey_with(user, key, hash, agent)
             .await
             && result.success()
         {
-            return true;
+            return AgentTry::Signed;
         }
     }
-    false
+    AgentTry::Refused
 }
 
 fn entry_of(

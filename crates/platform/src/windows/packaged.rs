@@ -18,10 +18,43 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
 
+/// Starts the packaged app with the ID `app` (`family!App`) with `args`, as its Start menu tile
+/// does. Fails when it isn't installed. Background thread; initializes COM.
+pub fn activate(app: &str, args: &str) -> Result<(), crate::error::PlatformError> {
+    use windows::Win32::System::Com::{
+        CLSCTX_LOCAL_SERVER, CoAllowSetForegroundWindow, CoCreateInstance,
+    };
+    use windows::Win32::UI::Shell::{
+        AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
+    };
+    use windows::core::PCWSTR;
+    let _com = crate::windows::fileops::Com::init()?;
+    let (app, args) = (arke_core::wide(app), arke_core::wide(args));
+    // SAFETY: COM is initialized on this thread; a built-in Windows component.
+    let manager: IApplicationActivationManager =
+        unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }?;
+    // Ignored: without it the app's window may open behind Arke's.
+    // SAFETY: manager is a valid interface; nothing is reserved.
+    let _ = unsafe { CoAllowSetForegroundWindow(&manager, None) };
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe { manager.ActivateApplication(PCWSTR(app.as_ptr()), PCWSTR(args.as_ptr()), AO_NONE) }?;
+    Ok(())
+}
+
 /// Item types (`Directory`, `Directory\Background`, `Drive`, `*`, `.txt`...) the command with
 /// class id `clsid` (`{...}`) is registered for; empty when the manifest can't be read.
 pub fn item_types(clsid: &str) -> Vec<String> {
     manifest_of(clsid).map_or_default(|xml| manifest_item_types(&xml, clsid))
+}
+
+/// Whether the COM class `clsid` (`{...}`) is registered on this PC: by a package (a packaged
+/// app's command or extension, `PackagedCom\ClassIndex`) or the classic way (a DLL's `CLSID` key).
+/// An uninstalled program takes both away. A key that can't be read counts as registered: a
+/// program that is there must not lose its row over a failed read. Two registry keys, read only.
+/// Background thread.
+pub fn class_registered(clsid: &str) -> bool {
+    let gone = |key: String| crate::windows::reg_known_empty(HKEY_CLASSES_ROOT, &key);
+    !(gone(format!(r"PackagedCom\ClassIndex\{clsid}")) && gone(format!(r"CLSID\{clsid}")))
 }
 
 fn manifest_of(clsid: &str) -> Option<String> {
@@ -334,6 +367,13 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+
+    /// #2298: Windows' own shortcut class is registered on every PC; a made-up one on none.
+    #[test]
+    fn tells_a_registered_class_from_one_that_is_not() {
+        assert!(class_registered("{00021401-0000-0000-C000-000000000046}"));
+        assert!(!class_registered("{A7C3E1D2-0000-4B1E-9F00-2298229822AA}"));
+    }
 
     /// Every command a manifest registers, with its item types, as NanaZip registers its own
     /// (one class for files, folders and drives, under three namespaces) (#283).

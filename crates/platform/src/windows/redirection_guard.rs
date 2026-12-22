@@ -202,6 +202,38 @@ pub fn restart_unguarded(by_policy: impl FnOnce() -> bool) -> bool {
     }
 }
 
+/// Marks an Arke the installer starts (`installer/arke.iss`); an update's `--after-update 0` says
+/// the same.
+pub const FROM_SETUP_ARG: &str = "--from-setup";
+
+/// An Arke the installer started (`from_setup`) starts again through the desktop shell, like
+/// RedirectionGuard's restart: as Setup's child it stays in what Setup leaves to the programs it
+/// starts, and the programs it opens then went with it (Firefox opened from it closed itself
+/// seconds later, a program started by a batch file ended with it, #414). Started from the Start
+/// menu, as the copy started again is, they don't. `true`: the new copy is starting, this one exits
+/// now. Not again in that copy ([`RELAUNCHED_ARG`]).
+pub fn restart_outside_setup(from_setup: bool) -> bool {
+    if !from_setup || relaunched() {
+        return false;
+    }
+    if !shell_available() {
+        log::warn!("started by the installer, and no desktop shell to start again from");
+        return false;
+    }
+    match relaunch() {
+        Ok(()) => {
+            log::info!("started by the installer: started again through the desktop shell");
+            true
+        }
+        Err(err) => {
+            log::warn!(
+                "started by the installer; starting again through the desktop shell failed ({err})"
+            );
+            false
+        }
+    }
+}
+
 /// Whether RedirectionGuard is on for this process. Windows before 10 22H2 doesn't know the
 /// policy and fails the call: nothing is enforced there.
 fn enforced() -> bool {
@@ -237,7 +269,6 @@ fn shell_available() -> bool {
 /// the shell's child: without this one's mitigations, and not elevated when the shell isn't.
 pub(crate) fn relaunch() -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let file: Vec<u16> = exe.as_os_str().encode_wide().collect();
     let dir: Vec<u16> = std::env::current_dir().map_or_else(
@@ -249,9 +280,7 @@ pub(crate) fn relaunch() -> Result<(), String> {
     // SAFETY: `command_line` is a valid NUL-terminated string (above), copied right away.
     let parameters = relaunch_parameters(unsafe { command_line.as_wide() });
     // The new copy is started by the shell: let it take the foreground this copy may have.
-    // Ignored: at worst it fails, which only means its window may open behind.
-    // SAFETY: no pointers.
-    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    crate::windows::process::allow_foreground();
     // On a thread of its own, so COM on the main thread is left as gpui expects to find it.
     let thread = std::thread::Builder::new()
         .name("relaunch".into())

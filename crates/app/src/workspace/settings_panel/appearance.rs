@@ -15,8 +15,8 @@ use gpui::{
 use rust_i18n::t;
 
 use super::rows::{
-    OptionFont, Ui, card, choice, choice_with, expander, row, row_over, set, sub_row, sub_row_with,
-    text_button,
+    OptionFont, Ui, card, choice, choice_with, expander, readable, row, row_over, set, sub_row,
+    sub_row_with, text_button,
 };
 use super::tiles::{
     Held, THEME_TILE, mode_tiles, pick, radio_group, swatch, swatch_ring, swatch_size,
@@ -56,6 +56,7 @@ pub(super) fn theme(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement 
     row_over(
         Icon::Theme,
         t!("settings.theme"),
+        None,
         None,
         mode_tiles(p.s, focus, held(focus, p.window), THEME_TILE),
     )
@@ -139,7 +140,7 @@ pub(super) fn tint(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
     }
 }
 
-/// The tints: none, the accent's, the file list's, and each swatch color; a color set some other
+/// The tints: none, the accent's, the file list's, a white file list, and each swatch color; a color set some other
 /// way (the settings file) is listed too, so the current one always is.
 pub(super) fn tint_options(current: Tint) -> Vec<(Tint, Cow<'static, str>)> {
     let mut options = vec![
@@ -147,6 +148,9 @@ pub(super) fn tint_options(current: Tint) -> Vec<(Tint, Cow<'static, str>)> {
         (Tint::Accent, t!("tint.accent")),
         // The sidebar and top bar as the file list, for whoever reads best on it (#576).
         (Tint::Paper, t!("tint.paper")),
+        // The files area in pure white in the light theme, for whoever finds the near-white
+        // over the material gray.
+        (Tint::White, t!("tint.white")),
     ];
     options.extend(
         theme::ACCENT_PRESETS
@@ -162,12 +166,14 @@ pub(super) fn tint_options(current: Tint) -> Vec<(Tint, Cow<'static, str>)> {
 }
 
 /// Accent: a round swatch per color and Windows' own, as one radio group, then "Custom", which
-/// opens the hue strip and the code under them.
+/// opens the hue strip and the code under them. The current color's name is beside the title: at
+/// the end of the swatches it read as the name of the last one, "Custom" (#957).
 pub(super) fn accent(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     row_over(
         Icon::Accent,
         t!("settings.accent"),
         Some(t!("settings.accent_desc")),
+        Some(accent_label(p.s.accent)),
         accent_body(p, cx),
     )
 }
@@ -287,13 +293,13 @@ pub(super) fn tint_label(tint: Tint) -> String {
         Tint::None => t!("tint.none").into_owned(),
         Tint::Accent => t!("tint.accent").into_owned(),
         Tint::Paper => t!("tint.paper").into_owned(),
+        Tint::White => t!("tint.white").into_owned(),
         Tint::Color(color) => color_label(color),
     }
 }
 
 /// The accent's swatches (Arke orange, each preset, Windows' own) as one radio group, "Custom"
-/// beside them and the current color's name; the hue strip and code under them while "Custom"
-/// is open.
+/// beside them; the hue strip and code under them while "Custom" is open.
 fn accent_body(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let (page, window) = (p.panel, p.window);
     let current = p.s.accent;
@@ -359,14 +365,7 @@ fn accent_body(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
                 .items_center()
                 .gap(theme::s_8())
                 .child(swatches)
-                .child(custom_swatch(open, custom_accent(current), cx))
-                .child(
-                    div()
-                        .pl(theme::s_4())
-                        .text_size(theme::fs_12())
-                        .text_color(theme::text_muted())
-                        .child(accent_label(current)),
-                ),
+                .child(custom_swatch(open, custom_accent(current), cx)),
         )
         .when(open, |d| {
             d.child(custom_editor(&page.accent_input, window, cx))
@@ -453,7 +452,7 @@ fn font_card(s: &Settings, fonts: &std::rc::Rc<Vec<SharedString>>, ui: &Ui) -> A
             .enumerate()
             .map(|(ix, (_, name))| {
                 if ix == 0 {
-                    SharedString::from(theme::DEFAULT_UI_FONT)
+                    theme::default_ui_font()
                 } else {
                     SharedString::from(name.to_string())
                 }
@@ -642,7 +641,7 @@ fn background_body(
                     div()
                         .text_size(theme::fs_12())
                         .text_color(theme::text_subtle())
-                        .child(t!("settings.background_hint").into_owned()),
+                        .child(readable(t!("settings.background_hint").into_owned())),
                 ),
         );
     let opacity = s.background_opacity.min(100);
